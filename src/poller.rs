@@ -1247,7 +1247,11 @@ fn format_antigravity_credential_watch_signature(
             Some(content) => {
                 let mut hasher = DefaultHasher::new();
                 content.hash(&mut hasher);
-                parts.push(format!("{target}|present|{}|{}", content.len(), hasher.finish()));
+                parts.push(format!(
+                    "{target}|present|{}|{}",
+                    content.len(),
+                    hasher.finish()
+                ));
             }
             None => parts.push(format!("{target}|missing")),
         }
@@ -2553,8 +2557,8 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_cli_transient_failure_keeps_retryable_error_when_fallback_returns_auth_required(
-    ) {
+    fn antigravity_cli_transient_failure_keeps_retryable_error_when_fallback_returns_auth_required()
+    {
         let now = parse_iso8601(Some("2026-12-21T03:25:00Z")).unwrap();
         let result = poll_antigravity_with(
             Some(PathBuf::from(r"C:\agy\agy.exe")),
