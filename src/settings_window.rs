@@ -5598,6 +5598,7 @@ mod tests {
                 *state = Some(AppState {
                     hwnd: SendHwnd::from_hwnd(HWND::default()),
                     taskbar_hwnd: None,
+                    widgets_bounds: None,
                     tray_notify_hwnd: None,
                     win_event_hook: None,
                     is_dark: false,

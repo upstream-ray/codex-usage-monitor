@@ -60,6 +60,7 @@ impl SendHwnd {
 struct AppState {
     hwnd: SendHwnd,
     taskbar_hwnd: Option<HWND>,
+    widgets_bounds: Option<RECT>,
     tray_notify_hwnd: Option<HWND>,
     win_event_hook: Option<HWINEVENTHOOK>,
     is_dark: bool,
@@ -209,6 +210,7 @@ const IDM_WINDOWS_STARTUP_SETTINGS: u16 = 130;
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
 const WM_APP_TASKBARS_CHANGED: u32 = WM_APP + 6;
+const WM_APP_WIDGETS_CHANGED: u32 = WM_APP + 7;
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -307,44 +309,89 @@ fn relaunch_self() {
 
 /// Recover after Explorer replaces the taskbar or destroys our embedded window.
 fn spawn_taskbar_watchdog() {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
-        if EXIT_REQUESTED.load(Ordering::Relaxed) {
-            return;
-        }
-        let attachment = {
-            let state = lock_state();
-            state.as_ref().and_then(|s| {
-                s.taskbar_hwnd
-                    .map(|taskbar| (taskbar, s.hwnd, s.monitor_device.clone()))
-            })
-        };
-        let Some((old, widget, preferred)) = attachment else {
-            continue;
-        };
-        let taskbars = native_interop::find_taskbars();
-        let widget_alive = unsafe { IsWindow(widget.to_hwnd()).as_bool() };
-        let taskbar_present = taskbars.iter().any(|taskbar| taskbar.hwnd == old);
-        if needs_taskbar_relaunch(widget_alive, taskbar_present, !taskbars.is_empty()) {
-            diagnose::log(format!(
+    std::thread::spawn(move || {
+        let mut widgets_probe = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
+            if EXIT_REQUESTED.load(Ordering::Relaxed) {
+                return;
+            }
+            let attachment = {
+                let state = lock_state();
+                state.as_ref().and_then(|s| {
+                    s.taskbar_hwnd.map(|taskbar| {
+                        (
+                            taskbar,
+                            s.hwnd,
+                            s.monitor_device.clone(),
+                            s.anchor_left && s.widget_visible,
+                        )
+                    })
+                })
+            };
+            let Some((old, widget, preferred, watch_widgets)) = attachment else {
+                continue;
+            };
+            let taskbars = native_interop::find_taskbars();
+            let widget_alive = unsafe { IsWindow(widget.to_hwnd()).as_bool() };
+            let taskbar_present = taskbars.iter().any(|taskbar| taskbar.hwnd == old);
+            if needs_taskbar_relaunch(widget_alive, taskbar_present, !taskbars.is_empty()) {
+                diagnose::log(format!(
                 "watchdog: widget_alive={widget_alive} taskbar old={:?} new={:?} -> relaunching",
                 old.0, taskbars[0].hwnd.0
             ));
-            relaunch_self();
-        } else if let Some(preferred) = preferred {
-            if taskbars.iter().any(|taskbar| {
-                taskbar.hwnd != old
-                    && native_interop::taskbar_monitor_device(taskbar).as_deref()
-                        == Some(&preferred)
-            }) {
-                // An embedded child may not receive the display-change broadcast.
-                unsafe {
-                    let _ = PostMessageW(
-                        widget.to_hwnd(),
-                        WM_APP_TASKBARS_CHANGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                relaunch_self();
+            } else if let Some(preferred) = preferred {
+                if taskbars.iter().any(|taskbar| {
+                    taskbar.hwnd != old
+                        && native_interop::taskbar_monitor_device(taskbar).as_deref()
+                            == Some(&preferred)
+                }) {
+                    // An embedded child may not receive the display-change broadcast.
+                    unsafe {
+                        let _ = PostMessageW(
+                            widget.to_hwnd(),
+                            WM_APP_TASKBARS_CHANGED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            if !watch_widgets {
+                widgets_probe = None;
+            } else if widget_alive && taskbar_present {
+                if widgets_probe.is_none() {
+                    widgets_probe = crate::taskbar_widgets::WidgetsProbe::new().ok();
+                }
+                if let Some(bounds) = widgets_probe
+                    .as_ref()
+                    .and_then(|probe| probe.bounds(old).ok())
+                {
+                    let changed = {
+                        let mut state = lock_state();
+                        state.as_mut().is_some_and(|s| {
+                            if s.taskbar_hwnd == Some(old)
+                                && s.anchor_left
+                                && s.widgets_bounds != bounds
+                            {
+                                s.widgets_bounds = bounds;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    };
+                    if changed {
+                        unsafe {
+                            let _ = PostMessageW(
+                                widget.to_hwnd(),
+                                WM_APP_WIDGETS_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1176,6 +1223,7 @@ fn attach_to_taskbar(hwnd: HWND, taskbar: native_interop::TaskbarWindow, index: 
     let mut state = lock_state();
     if let Some(s) = state.as_mut() {
         s.taskbar_hwnd = Some(taskbar.hwnd);
+        s.widgets_bounds = None;
         s.tray_notify_hwnd = tray_notify;
         s.win_event_hook = hook;
         s.taskbar_index = index;
@@ -2420,6 +2468,7 @@ pub fn run() {
             *state = Some(AppState {
                 hwnd: SendHwnd::from_hwnd(hwnd),
                 taskbar_hwnd: None,
+                widgets_bounds: None,
                 tray_notify_hwnd: None,
                 win_event_hook: None,
                 is_dark,
@@ -3445,7 +3494,7 @@ fn position_at_taskbar() {
     refresh_dpi();
     // Drop the app-state lock before any Win32 call that may synchronously
     // re-enter our window procedure.
-    let (hwnd, embedded, tray_offset, anchor_left, taskbar_hwnd) = {
+    let (hwnd, embedded, tray_offset, anchor_left, taskbar_hwnd, widgets_bounds) = {
         let state = lock_state();
         let s = match state.as_ref() {
             Some(s) => s,
@@ -3471,6 +3520,7 @@ fn position_at_taskbar() {
             s.tray_offset,
             s.anchor_left,
             taskbar_hwnd,
+            s.widgets_bounds,
         )
     };
 
@@ -3515,15 +3565,15 @@ fn position_at_taskbar() {
 
     let widget_height = sc(WIDGET_HEIGHT).min(taskbar_height);
     let y = compute_anchor_y(anchor_top, anchor_height, widget_height);
+    let left = if anchor_left {
+        crate::taskbar_widgets::left_edge(taskbar_rect, widgets_bounds, sc(8))
+    } else {
+        taskbar_rect.left
+    };
+    let x = compute_anchor_x(left, tray_left, widget_width, tray_offset, anchor_left);
     if embedded {
         // Child window: coordinates relative to parent (taskbar)
-        let x = compute_anchor_x(
-            taskbar_rect.left,
-            tray_left,
-            widget_width,
-            tray_offset,
-            anchor_left,
-        ) - taskbar_rect.left;
+        let x = x - taskbar_rect.left;
         native_interop::move_window(hwnd, x, y - taskbar_rect.top, widget_width, widget_height);
         diagnose::log(format!(
             "positioned embedded widget at x={x} y={} w={widget_width} h={widget_height}",
@@ -3531,13 +3581,6 @@ fn position_at_taskbar() {
         ));
     } else {
         // Topmost popup: screen coordinates
-        let x = compute_anchor_x(
-            taskbar_rect.left,
-            tray_left,
-            widget_width,
-            tray_offset,
-            anchor_left,
-        );
         native_interop::move_window(hwnd, x, y, widget_width, widget_height);
         diagnose::log(format!(
             "positioned fallback widget at x={x} y={y} w={widget_width} h={widget_height}"
@@ -3675,6 +3718,11 @@ unsafe extern "system" fn wnd_proc(
                 position_at_taskbar();
                 render_layered();
             }
+            LRESULT(0)
+        }
+        WM_APP_WIDGETS_CHANGED => {
+            position_at_taskbar();
+            render_layered();
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED_MSG | WM_SETTINGCHANGE => {
