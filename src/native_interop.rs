@@ -319,6 +319,26 @@ mod attachment_tests {
                 )
                 .expect("the widget must repaint after every reattachment");
             }
+            // Explorer can add its content bridge after we attach.
+            let bridge = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("content-bridge-test"),
+                WS_CHILD,
+                0,
+                0,
+                20,
+                20,
+                second_parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SetWindowPos(bridge, HWND_TOP, 0, 0, 20, 20, SWP_NOACTIVATE).unwrap();
+            assert_eq!(GetTopWindow(second_parent).unwrap(), bridge);
+            position_embedded(child, 0, 0, 2, 2);
+            assert_eq!(GetTopWindow(second_parent).unwrap(), child);
             assert!(!embed_in_taskbar(child, HWND::default()));
             assert_eq!(GetParent(child).unwrap(), second_parent);
             let _ = SelectObject(dc, old);
@@ -330,6 +350,15 @@ mod attachment_tests {
                 "removing the host also destroys its child"
             );
             DestroyWindow(parent).unwrap();
+        }
+    }
+}
+
+/// Keep the widget above Explorer's content bridge without activating it.
+pub fn position_embedded(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        if SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE).is_err() {
+            move_window(hwnd, x, y, w, h);
         }
     }
 }

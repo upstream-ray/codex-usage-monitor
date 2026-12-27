@@ -2690,6 +2690,8 @@ pub fn run() {
             .is_some_and(|taskbar| attach_to_taskbar(hwnd, *taskbar, selected_index))
         {
             embedded = true;
+            // Recheck z-order once Explorer has finished building the taskbar.
+            SetTimer(hwnd, TIMER_TASKBAR_RETRY, 3_000, None);
         } else {
             // During login Explorer may create its taskbar after this app starts.
             SetTimer(hwnd, TIMER_TASKBAR_RETRY, 2_000, None);
@@ -3787,8 +3789,7 @@ fn position_at_taskbar() {
                 current_usage_layout_widths(s),
             );
             s.credit_hidden_for_space = credit.as_deref().is_some_and(|value| {
-                base + credit_extra_width(s.language, s.appearance, value)
-                    > tray_left - left
+                base + credit_extra_width(s.language, s.appearance, value) > tray_left - left
             });
         }
     }
@@ -3818,7 +3819,7 @@ fn position_at_taskbar() {
     if embedded {
         // Child window: coordinates relative to parent (taskbar)
         let x = x - taskbar_rect.left;
-        native_interop::move_window(hwnd, x, y - taskbar_rect.top, widget_width, widget_height);
+        native_interop::position_embedded(hwnd, x, y - taskbar_rect.top, widget_width, widget_height);
         diagnose::log(format!(
             "positioned embedded widget at x={x} y={} w={widget_width} h={widget_height}",
             y - taskbar_rect.top
@@ -4004,8 +4005,10 @@ unsafe extern "system" fn wnd_proc(
                     let embedded = lock_state().as_ref().is_some_and(|s| s.embedded);
                     if embedded {
                         let _ = KillTimer(hwnd, TIMER_TASKBAR_RETRY);
+                        position_at_taskbar();
+                        render_layered();
                     } else if refresh_taskbar_selection(hwnd) {
-                        let _ = KillTimer(hwnd, TIMER_TASKBAR_RETRY);
+                        SetTimer(hwnd, TIMER_TASKBAR_RETRY, 3_000, None);
                         position_at_taskbar();
                         render_layered();
                         diagnose::log("taskbar attached after startup retry");
@@ -4168,7 +4171,7 @@ unsafe extern "system" fn wnd_proc(
                     move_target
                 {
                     if embedded {
-                        native_interop::move_window(
+                        native_interop::position_embedded(
                             hwnd_val,
                             x,
                             y - taskbar_top,

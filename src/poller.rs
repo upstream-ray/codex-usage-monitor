@@ -100,16 +100,7 @@ struct CodexTokenData {
 #[derive(Deserialize)]
 struct CodexUsageResponse {
     rate_limit: Option<Option<Box<CodexRateLimitDetails>>>,
-    credits: Option<CodexCredits>,
-}
-
-#[derive(Deserialize)]
-struct CodexCredits {
-    #[serde(default)]
-    has_credits: bool,
-    #[serde(default)]
-    unlimited: bool,
-    balance: Option<String>,
+    credits: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1080,14 +1071,20 @@ fn fetch_codex_usage(token: &str, account_id: Option<&str>) -> Result<UsageData,
 
 fn codex_usage_from_response(response: CodexUsageResponse) -> Option<UsageData> {
     let credit_balance = response.credits.and_then(|credits| {
-        if !credits.has_credits || credits.unlimited {
+        if !credits.get("has_credits")?.as_bool()? {
             return None;
         }
-        credits
-            .balance?
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
+        if let Some(unlimited) = credits.get("unlimited") {
+            if unlimited.as_bool()? {
+                return None;
+            }
+        }
+        let balance = credits.get("balance")?;
+        let value = match balance.as_str() {
+            Some(text) => text.parse::<f64>().ok()?,
+            None => balance.as_f64()?,
+        };
+        (value.is_finite() && value >= 0.0).then_some(value)
     });
     let mut data = UsageData::default();
     data.credit_balance = credit_balance;
@@ -2081,7 +2078,12 @@ mod tests {
             parse(r#"{"has_credits":true,"unlimited":false,"balance":"939.7148505000"}"#),
             Some(939.7148505)
         );
+        assert_eq!(parse(r#"{"has_credits":true,"balance":42.5}"#), Some(42.5));
         for credits in [
+            r#"{"has_credits":true,"balance":{}}"#,
+            r#"{"has_credits":true,"unlimited":null,"balance":99}"#,
+            r#"{"has_credits":"bad","balance":9}"#,
+            "false",
             r#"{"has_credits":false,"unlimited":false,"balance":"12.0"}"#,
             r#"{"has_credits":true,"unlimited":true,"balance":"12.0"}"#,
             r#"{"has_credits":true,"unlimited":false,"balance":null}"#,
