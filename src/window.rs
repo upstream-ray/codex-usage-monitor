@@ -60,6 +60,7 @@ impl SendHwnd {
 struct AppState {
     hwnd: SendHwnd,
     taskbar_hwnd: Option<HWND>,
+    widgets_bounds: Option<RECT>,
     tray_notify_hwnd: Option<HWND>,
     win_event_hook: Option<HWINEVENTHOOK>,
     is_dark: bool,
@@ -90,6 +91,8 @@ struct AppState {
     antigravity_groups: Vec<String>,
     show_session_window: bool,
     show_weekly_window: bool,
+    show_credit_balance: bool,
+    credit_hidden_for_space: bool,
     alert_threshold_percent: u8,
     notified_quota_windows: BTreeSet<String>,
     notify_on_reset: bool,
@@ -171,6 +174,7 @@ const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
 const IDM_SHOW_SESSION_WINDOW: u16 = 71;
 const IDM_SHOW_WEEKLY_WINDOW: u16 = 72;
+const IDM_SHOW_CREDIT_BALANCE: u16 = 73;
 const IDM_ALERT_OFF: u16 = 80;
 const IDM_ALERT_10: u16 = 81;
 const IDM_ALERT_20: u16 = 82;
@@ -209,6 +213,7 @@ const IDM_WINDOWS_STARTUP_SETTINGS: u16 = 130;
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
 const WM_APP_TASKBARS_CHANGED: u32 = WM_APP + 6;
+const WM_APP_WIDGETS_CHANGED: u32 = WM_APP + 7;
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
@@ -307,44 +312,89 @@ fn relaunch_self() {
 
 /// Recover after Explorer replaces the taskbar or destroys our embedded window.
 fn spawn_taskbar_watchdog() {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
-        if EXIT_REQUESTED.load(Ordering::Relaxed) {
-            return;
-        }
-        let attachment = {
-            let state = lock_state();
-            state.as_ref().and_then(|s| {
-                s.taskbar_hwnd
-                    .map(|taskbar| (taskbar, s.hwnd, s.monitor_device.clone()))
-            })
-        };
-        let Some((old, widget, preferred)) = attachment else {
-            continue;
-        };
-        let taskbars = native_interop::find_taskbars();
-        let widget_alive = unsafe { IsWindow(widget.to_hwnd()).as_bool() };
-        let taskbar_present = taskbars.iter().any(|taskbar| taskbar.hwnd == old);
-        if needs_taskbar_relaunch(widget_alive, taskbar_present, !taskbars.is_empty()) {
-            diagnose::log(format!(
+    std::thread::spawn(move || {
+        let mut widgets_probe = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
+            if EXIT_REQUESTED.load(Ordering::Relaxed) {
+                return;
+            }
+            let attachment = {
+                let state = lock_state();
+                state.as_ref().and_then(|s| {
+                    s.taskbar_hwnd.map(|taskbar| {
+                        (
+                            taskbar,
+                            s.hwnd,
+                            s.monitor_device.clone(),
+                            s.anchor_left && s.widget_visible,
+                        )
+                    })
+                })
+            };
+            let Some((old, widget, preferred, watch_widgets)) = attachment else {
+                continue;
+            };
+            let taskbars = native_interop::find_taskbars();
+            let widget_alive = unsafe { IsWindow(widget.to_hwnd()).as_bool() };
+            let taskbar_present = taskbars.iter().any(|taskbar| taskbar.hwnd == old);
+            if needs_taskbar_relaunch(widget_alive, taskbar_present, !taskbars.is_empty()) {
+                diagnose::log(format!(
                 "watchdog: widget_alive={widget_alive} taskbar old={:?} new={:?} -> relaunching",
                 old.0, taskbars[0].hwnd.0
             ));
-            relaunch_self();
-        } else if let Some(preferred) = preferred {
-            if taskbars.iter().any(|taskbar| {
-                taskbar.hwnd != old
-                    && native_interop::taskbar_monitor_device(taskbar).as_deref()
-                        == Some(&preferred)
-            }) {
-                // An embedded child may not receive the display-change broadcast.
-                unsafe {
-                    let _ = PostMessageW(
-                        widget.to_hwnd(),
-                        WM_APP_TASKBARS_CHANGED,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                relaunch_self();
+            } else if let Some(preferred) = preferred {
+                if taskbars.iter().any(|taskbar| {
+                    taskbar.hwnd != old
+                        && native_interop::taskbar_monitor_device(taskbar).as_deref()
+                            == Some(&preferred)
+                }) {
+                    // An embedded child may not receive the display-change broadcast.
+                    unsafe {
+                        let _ = PostMessageW(
+                            widget.to_hwnd(),
+                            WM_APP_TASKBARS_CHANGED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            if !watch_widgets {
+                widgets_probe = None;
+            } else if widget_alive && taskbar_present {
+                if widgets_probe.is_none() {
+                    widgets_probe = crate::taskbar_widgets::WidgetsProbe::new().ok();
+                }
+                if let Some(bounds) = widgets_probe
+                    .as_ref()
+                    .and_then(|probe| probe.bounds(old).ok())
+                {
+                    let changed = {
+                        let mut state = lock_state();
+                        state.as_mut().is_some_and(|s| {
+                            if s.taskbar_hwnd == Some(old)
+                                && s.anchor_left
+                                && s.widgets_bounds != bounds
+                            {
+                                s.widgets_bounds = bounds;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                    };
+                    if changed {
+                        unsafe {
+                            let _ = PostMessageW(
+                                widget.to_hwnd(),
+                                WM_APP_WIDGETS_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -615,6 +665,8 @@ struct SettingsFile {
     #[serde(default = "default_show_usage_window")]
     show_weekly_window: bool,
     #[serde(default)]
+    show_credit_balance: bool,
+    #[serde(default)]
     alert_threshold_percent: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notified_quota_windows: Vec<String>,
@@ -653,6 +705,7 @@ impl Default for SettingsFile {
             antigravity_quota_group: None,
             show_session_window: true,
             show_weekly_window: true,
+            show_credit_balance: false,
             alert_threshold_percent: 0,
             notified_quota_windows: Vec::new(),
             passive_monitoring: true,
@@ -807,6 +860,7 @@ fn save_state_settings() {
             antigravity_quota_group: s.antigravity_quota_group.clone(),
             show_session_window: s.show_session_window,
             show_weekly_window: s.show_weekly_window,
+            show_credit_balance: s.show_credit_balance,
             alert_threshold_percent: s.alert_threshold_percent,
             notified_quota_windows: s.notified_quota_windows.iter().cloned().collect(),
             passive_monitoring: privacy.passive_monitoring,
@@ -1176,6 +1230,7 @@ fn attach_to_taskbar(hwnd: HWND, taskbar: native_interop::TaskbarWindow, index: 
     let mut state = lock_state();
     if let Some(s) = state.as_mut() {
         s.taskbar_hwnd = Some(taskbar.hwnd);
+        s.widgets_bounds = None;
         s.tray_notify_hwnd = tray_notify;
         s.win_event_hook = hook;
         s.taskbar_index = index;
@@ -1238,13 +1293,56 @@ fn taskbar_at_point(pt: POINT) -> Option<(usize, native_interop::TaskbarWindow)>
 }
 
 fn tray_left_for_taskbar(taskbar_hwnd: HWND, taskbar_rect: RECT) -> i32 {
-    let mut tray_left = taskbar_rect.right;
-    if let Some(tray_hwnd) = native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd") {
-        if let Some(tray_rect) = native_interop::get_window_rect_safe(tray_hwnd) {
-            tray_left = tray_rect.left;
+    for class in ["TrayNotifyWnd", "ClockButton", "TrayClockWClass"] {
+        if let Some(area_rect) = native_interop::find_child_window(taskbar_hwnd, class)
+            .and_then(native_interop::get_window_rect_safe)
+        {
+            if let Some(left) = notification_area_left(taskbar_rect, area_rect) {
+                return left;
+            }
         }
     }
-    tray_left
+
+    // Windows 11 secondary taskbars can compose the clock without exposing a
+    // TrayNotifyWnd or clock HWND. Reuse the primary tray's width, scaled for
+    // this taskbar's height, rather than placing the widget over the clock.
+    let primary_area = native_interop::find_taskbars()
+        .into_iter()
+        .find(|taskbar| taskbar.is_primary)
+        .and_then(|primary| {
+            let area = native_interop::find_child_window(primary.hwnd, "TrayNotifyWnd")
+                .and_then(native_interop::get_window_rect_safe)?;
+            notification_area_left(primary.rect, area)?;
+            Some((
+                area.right - area.left,
+                primary.rect.bottom - primary.rect.top,
+            ))
+        });
+    let height = (taskbar_rect.bottom - taskbar_rect.top).max(0);
+    let reserved_width = fallback_notification_width(height, primary_area);
+    (taskbar_rect.right - reserved_width).max(taskbar_rect.left)
+}
+
+fn notification_area_left(taskbar: RECT, area: RECT) -> Option<i32> {
+    (area.left >= taskbar.left
+        && area.left < area.right
+        && area.right <= taskbar.right
+        && area.top < area.bottom
+        && area.top < taskbar.bottom
+        && area.bottom > taskbar.top)
+        .then_some(area.left)
+}
+
+fn fallback_notification_width(height: i32, primary_area: Option<(i32, i32)>) -> i32 {
+    // Leave a conservative clock-sized area when the primary tray is absent
+    // too (for example while Explorer is rebuilding its taskbars).
+    let minimum = height.saturating_mul(4);
+    primary_area
+        .filter(|&(width, primary_height)| width > 0 && primary_height > 0)
+        .map(|(width, primary_height)| {
+            ((width as f64 * height as f64 / primary_height as f64).ceil() as i32).max(minimum)
+        })
+        .unwrap_or(minimum)
 }
 
 fn clamp_offset_for_taskbar(taskbar_hwnd: HWND, taskbar_rect: RECT, offset: i32) -> i32 {
@@ -1982,6 +2080,85 @@ const SIMPLIFIED_CHINESE_TEXT_WIDTH: i32 = 138;
 const MODEL_RIGHT_MARGIN: i32 = 9;
 const RIGHT_MARGIN: i32 = 4;
 const WIDGET_HEIGHT: i32 = 46;
+const CREDIT_GAP: i32 = 8;
+
+fn credit_label(language: LanguageId) -> &'static str {
+    match language {
+        LanguageId::English => "Extra credits",
+        LanguageId::Dutch => "Extra tegoed",
+        LanguageId::Spanish => "Créditos extra",
+        LanguageId::French => "Crédits suppl.",
+        LanguageId::German => "Extra-Guthaben",
+        LanguageId::Italian => "Crediti extra",
+        LanguageId::Japanese => "追加クレジット",
+        LanguageId::Korean => "추가 크레딧",
+        LanguageId::SimplifiedChinese => "额外点数",
+        LanguageId::TraditionalChinese => "額外點數",
+        LanguageId::Russian => "Доп. кредиты",
+        LanguageId::PortugueseBrazil => "Créditos extras",
+    }
+}
+
+fn credit_value(balance: f64) -> String {
+    if balance >= 1_000_000.0 {
+        format!("{:.1}M", balance / 1_000_000.0)
+    } else if balance >= 10_000.0 {
+        format!("{:.1}k", balance / 1_000.0)
+    } else {
+        format!("{balance:.1}")
+    }
+}
+
+fn eligible_credit_balance(state: &AppState) -> Option<f64> {
+    if !state.show_codex
+        || !state.show_credit_balance
+        || !state.has_poll_result
+        || state.monitor.services[1].error.is_some()
+    {
+        return None;
+    }
+    state.data.as_ref()?.codex.as_ref()?.credit_balance
+}
+
+fn visible_credit_balance(state: &AppState) -> Option<f64> {
+    (!state.credit_hidden_for_space)
+        .then(|| eligible_credit_balance(state))
+        .flatten()
+}
+
+fn credit_column_width(language: LanguageId, appearance: Appearance, value: &str) -> i32 {
+    unsafe {
+        let hdc = GetDC(HWND::default());
+        if hdc.is_invalid() {
+            return sc(100);
+        }
+        let font = create_widget_font(appearance);
+        if font.is_invalid() {
+            ReleaseDC(HWND::default(), hdc);
+            return sc(100);
+        }
+        let old_font = SelectObject(hdc, font);
+        let width = [credit_label(language), value]
+            .into_iter()
+            .map(|value| {
+                let wide: Vec<u16> = value.encode_utf16().collect();
+                let mut size = SIZE::default();
+                if GetTextExtentPoint32W(hdc, &wide, &mut size).as_bool() {
+                    size.cx
+                } else {
+                    0
+                }
+            })
+            .max()
+            .unwrap_or(0)
+            .max(sc(70))
+            + sc(4);
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(font);
+        ReleaseDC(HWND::default(), hdc);
+        width
+    }
+}
 
 fn is_drag_handle_point(client_x: i32, client_y: i32) -> bool {
     let divider_h = sc(25);
@@ -2184,7 +2361,7 @@ fn widget_width_from_columns(
 }
 
 fn total_widget_width_for_state(state: &AppState) -> i32 {
-    widget_width_from_columns(
+    let base = widget_width_from_columns(
         active_model_count(
             state.show_claude_code,
             state.show_codex,
@@ -2192,7 +2369,20 @@ fn total_widget_width_for_state(state: &AppState) -> i32 {
         ),
         state.appearance,
         current_usage_layout_widths(state),
-    )
+    );
+    let credit = visible_credit_balance(state).map(credit_value);
+    base + credit.as_deref().map_or(0, |value| {
+        credit_extra_width(state.language, state.appearance, value)
+    })
+}
+
+fn credit_extra_width(language: LanguageId, appearance: Appearance, value: &str) -> i32 {
+    sc(CREDIT_GAP * 2 + 1) + credit_column_width(language, appearance, value)
+}
+
+fn credit_appearance(mut appearance: Appearance, height: i32) -> Appearance {
+    appearance.font_size = appearance.font_size.fit(height, 2, sc);
+    appearance
 }
 
 fn has_cross_day_reset(
@@ -2420,6 +2610,7 @@ pub fn run() {
             *state = Some(AppState {
                 hwnd: SendHwnd::from_hwnd(hwnd),
                 taskbar_hwnd: None,
+                widgets_bounds: None,
                 tray_notify_hwnd: None,
                 win_event_hook: None,
                 is_dark,
@@ -2450,6 +2641,8 @@ pub fn run() {
 
                 show_session_window: settings.show_session_window,
                 show_weekly_window: settings.show_weekly_window,
+                show_credit_balance: settings.show_credit_balance,
+                credit_hidden_for_space: false,
                 alert_threshold_percent: settings.alert_threshold_percent,
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
                 notify_on_reset: settings.notify_on_reset,
@@ -2497,6 +2690,8 @@ pub fn run() {
             .is_some_and(|taskbar| attach_to_taskbar(hwnd, *taskbar, selected_index))
         {
             embedded = true;
+            // Recheck z-order once Explorer has finished building the taskbar.
+            SetTimer(hwnd, TIMER_TASKBAR_RETRY, 3_000, None);
         } else {
             // During login Explorer may create its taskbar after this app starts.
             SetTimer(hwnd, TIMER_TASKBAR_RETRY, 2_000, None);
@@ -2641,6 +2836,11 @@ fn update_quota_tooltips() {
             let count = active_model_count(s.show_claude_code, s.show_codex, s.show_antigravity);
             let (label_width, text_width) = current_usage_layout_widths(s);
             let width = model_usage_width(row_bar_segment_count(count), text_width, s.appearance);
+            let credit = visible_credit_balance(s).map(|balance| {
+                let value = credit_value(balance);
+                let extra_width = credit_extra_width(s.language, s.appearance, &value);
+                (balance, value, extra_width)
+            });
             let mut left = sc(LEFT_DIVIDER_W)
                 + sc(DIVIDER_RIGHT_MARGIN)
                 + period_label_column_width(label_width, s.appearance);
@@ -2689,6 +2889,22 @@ fn update_quota_tooltips() {
                     text,
                 ));
                 left += width + sc(MODEL_RIGHT_MARGIN);
+                if id == 1 {
+                    if let Some((balance, value, extra_width)) = &credit {
+                        let credit_left = left + sc(CREDIT_GAP + 1);
+                        let column_width = credit_column_width(s.language, s.appearance, value);
+                        regions.push((
+                            RECT {
+                                left: credit_left,
+                                top: 0,
+                                right: credit_left + column_width,
+                                bottom: sc(WIDGET_HEIGHT),
+                            },
+                            format!("{}: {balance}", credit_label(s.language)),
+                        ));
+                        left += extra_width;
+                    }
+                }
             }
         }
         (s.hwnd.to_hwnd(), regions)
@@ -2707,6 +2923,7 @@ struct WidgetContent<'a> {
     visible_rows: [bool; 2],
     used: [[f64; 3]; 2],
     text: [[std::borrow::Cow<'a, str>; 3]; 2],
+    credit: Option<std::borrow::Cow<'a, str>>,
 }
 
 const WIDGET_PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigravity];
@@ -2745,6 +2962,7 @@ impl WidgetContent<'static> {
                     &s.antigravity_weekly_text,
                 ]),
             ],
+            credit: visible_credit_balance(s).map(|balance| credit_value(balance).into()),
         }
     }
 }
@@ -2889,6 +3107,7 @@ fn paint_content(hdc: HDC, width: i32, height: i32, content: &WidgetContent<'_>)
         visible_rows,
         used,
         ref text,
+        ref credit,
     } = *content;
     let rows = visible_rows
         .into_iter()
@@ -2985,6 +3204,11 @@ fn paint_content(hdc: HDC, width: i32, height: i32, content: &WidgetContent<'_>)
                 if visible {
                     provider_icons::draw(hdc, icon_x, (height - size) / 2, size, provider);
                     icon_x += model_width;
+                    if matches!(provider, Provider::Codex) {
+                        if let Some(value) = credit.as_deref() {
+                            icon_x += credit_extra_width(language, appearance, value);
+                        }
+                    }
                 }
             }
         }
@@ -3044,8 +3268,70 @@ fn paint_content(hdc: HDC, width: i32, height: i32, content: &WidgetContent<'_>)
                     appearance,
                 );
                 model_x += model_width;
+                if matches!(provider, Provider::Codex) {
+                    if let Some(value) = credit.as_deref() {
+                        model_x += credit_extra_width(language, appearance, value);
+                    }
+                }
             }
             row_y += row_height + row_gap;
+        }
+
+        if let Some(value) = credit.as_deref() {
+            let column_width = credit_column_width(language, appearance, value);
+            let codex_column = 1 + providers[0] as i32;
+            let left = model_left + model_width * codex_column + sc(CREDIT_GAP + 1);
+            let divider = RECT {
+                left: left - sc(CREDIT_GAP) - sc(1),
+                top: divider_top,
+                right: left - sc(CREDIT_GAP),
+                bottom: divider_bottom,
+            };
+            let divider_brush = CreateSolidBrush(COLORREF(text_color.to_colorref()));
+            FillRect(hdc, &divider, divider_brush);
+            let _ = DeleteObject(divider_brush);
+
+            let credit_appearance = credit_appearance(content.appearance, height);
+            let credit_font = create_widget_font(credit_appearance);
+            let previous_font = if credit_font.is_invalid() {
+                None
+            } else {
+                Some(SelectObject(hdc, credit_font))
+            };
+            let credit_row_height = credit_appearance.row_height().min((height / 2).max(1));
+            let credit_gap = (height - 2 * credit_row_height).clamp(0, sc(5));
+            let top = ((height - 2 * credit_row_height - credit_gap) / 2).max(0);
+            let mut label_wide: Vec<u16> = credit_label(language).encode_utf16().collect();
+            let mut value_wide: Vec<u16> = value.encode_utf16().collect();
+            let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
+            let _ = DrawTextW(
+                hdc,
+                &mut label_wide,
+                &mut RECT {
+                    left,
+                    top,
+                    right: left + column_width,
+                    bottom: top + credit_row_height,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = SetTextColor(hdc, COLORREF(codex_brand_color(is_dark).to_colorref()));
+            let value_top = top + credit_row_height + credit_gap;
+            let _ = DrawTextW(
+                hdc,
+                &mut value_wide,
+                &mut RECT {
+                    left,
+                    top: value_top,
+                    right: left + column_width,
+                    bottom: value_top + credit_row_height,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            if let Some(previous_font) = previous_font {
+                SelectObject(hdc, previous_font);
+                let _ = DeleteObject(credit_font);
+            }
         }
 
         SelectObject(hdc, old_font);
@@ -3445,7 +3731,7 @@ fn position_at_taskbar() {
     refresh_dpi();
     // Drop the app-state lock before any Win32 call that may synchronously
     // re-enter our window procedure.
-    let (hwnd, embedded, tray_offset, anchor_left, taskbar_hwnd) = {
+    let (hwnd, embedded, tray_offset, anchor_left, taskbar_hwnd, widgets_bounds) = {
         let state = lock_state();
         let s = match state.as_ref() {
             Some(s) => s,
@@ -3471,6 +3757,7 @@ fn position_at_taskbar() {
             s.tray_offset,
             s.anchor_left,
             taskbar_hwnd,
+            s.widgets_bounds,
         )
     };
 
@@ -3483,16 +3770,29 @@ fn position_at_taskbar() {
     };
 
     let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
-    let mut tray_left = taskbar_rect.right;
+    let tray_left = tray_left_for_taskbar(taskbar_hwnd, taskbar_rect);
     let anchor_top = taskbar_rect.top;
     let anchor_height = taskbar_height;
+    let left = if anchor_left {
+        crate::taskbar_widgets::left_edge(taskbar_rect, widgets_bounds, sc(8))
+    } else {
+        taskbar_rect.left
+    };
 
-    if let Some(tray_hwnd) = native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd") {
-        if let Some(tray_rect) = native_interop::get_window_rect_safe(tray_hwnd) {
-            tray_left = tray_rect.left;
+    {
+        let mut state = lock_state();
+        if let Some(s) = state.as_mut() {
+            let credit = eligible_credit_balance(s).map(credit_value);
+            let base = widget_width_from_columns(
+                active_model_count(s.show_claude_code, s.show_codex, s.show_antigravity),
+                s.appearance,
+                current_usage_layout_widths(s),
+            );
+            s.credit_hidden_for_space = credit.as_deref().is_some_and(|value| {
+                base + credit_extra_width(s.language, s.appearance, value) > tray_left - left
+            });
         }
     }
-
     let widget_width = total_widget_width();
     let max_offset = (tray_left - taskbar_rect.left - widget_width).max(0);
     let tray_offset = tray_offset.clamp(0, max_offset);
@@ -3515,29 +3815,23 @@ fn position_at_taskbar() {
 
     let widget_height = sc(WIDGET_HEIGHT).min(taskbar_height);
     let y = compute_anchor_y(anchor_top, anchor_height, widget_height);
+    let x = compute_anchor_x(left, tray_left, widget_width, tray_offset, anchor_left);
     if embedded {
         // Child window: coordinates relative to parent (taskbar)
-        let x = compute_anchor_x(
-            taskbar_rect.left,
-            tray_left,
+        let x = x - taskbar_rect.left;
+        native_interop::position_embedded(
+            hwnd,
+            x,
+            y - taskbar_rect.top,
             widget_width,
-            tray_offset,
-            anchor_left,
-        ) - taskbar_rect.left;
-        native_interop::move_window(hwnd, x, y - taskbar_rect.top, widget_width, widget_height);
+            widget_height,
+        );
         diagnose::log(format!(
             "positioned embedded widget at x={x} y={} w={widget_width} h={widget_height}",
             y - taskbar_rect.top
         ));
     } else {
         // Topmost popup: screen coordinates
-        let x = compute_anchor_x(
-            taskbar_rect.left,
-            tray_left,
-            widget_width,
-            tray_offset,
-            anchor_left,
-        );
         native_interop::move_window(hwnd, x, y, widget_width, widget_height);
         diagnose::log(format!(
             "positioned fallback widget at x={x} y={y} w={widget_width} h={widget_height}"
@@ -3677,6 +3971,11 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_WIDGETS_CHANGED => {
+            position_at_taskbar();
+            render_layered();
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED_MSG | WM_SETTINGCHANGE => {
             if msg == WM_DPICHANGED_MSG {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
@@ -3712,8 +4011,10 @@ unsafe extern "system" fn wnd_proc(
                     let embedded = lock_state().as_ref().is_some_and(|s| s.embedded);
                     if embedded {
                         let _ = KillTimer(hwnd, TIMER_TASKBAR_RETRY);
+                        position_at_taskbar();
+                        render_layered();
                     } else if refresh_taskbar_selection(hwnd) {
-                        let _ = KillTimer(hwnd, TIMER_TASKBAR_RETRY);
+                        SetTimer(hwnd, TIMER_TASKBAR_RETRY, 3_000, None);
                         position_at_taskbar();
                         render_layered();
                         diagnose::log("taskbar attached after startup retry");
@@ -3834,16 +4135,7 @@ unsafe extern "system" fn wnd_proc(
                     // Clamp: don't go past left edge of taskbar
                     if let Some(taskbar_hwnd) = taskbar_hwnd {
                         if let Some(taskbar_rect) = native_interop::get_taskbar_rect(taskbar_hwnd) {
-                            let mut tray_left = taskbar_rect.right;
-                            if let Some(tray_hwnd) =
-                                native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd")
-                            {
-                                if let Some(tray_rect) =
-                                    native_interop::get_window_rect_safe(tray_hwnd)
-                                {
-                                    tray_left = tray_rect.left;
-                                }
-                            }
+                            let tray_left = tray_left_for_taskbar(taskbar_hwnd, taskbar_rect);
                             let widget_width = total_widget_width_for_state(s);
                             let max_offset = (tray_left - taskbar_rect.left - widget_width).max(0);
                             if new_offset > max_offset {
@@ -3885,7 +4177,7 @@ unsafe extern "system" fn wnd_proc(
                     move_target
                 {
                     if embedded {
-                        native_interop::move_window(
+                        native_interop::position_embedded(
                             hwnd_val,
                             x,
                             y - taskbar_top,
@@ -4130,6 +4422,13 @@ unsafe extern "system" fn wnd_proc(
                     save_state_settings();
                     render_layered();
                     sync_tray_icons(hwnd);
+                }
+                IDM_SHOW_CREDIT_BALANCE => {
+                    if let Some(s) = lock_state().as_mut() {
+                        s.show_credit_balance = !s.show_credit_balance;
+                    }
+                    save_state_settings();
+                    render_layered();
                 }
                 IDM_THEME_SYSTEM | IDM_THEME_LIGHT | IDM_THEME_DARK => {
                     let theme = match id {
@@ -4985,9 +5284,52 @@ mod tests {
                         assert!(width <= reset_width, "{language:?}: {reset:?}");
                         assert!(height <= appearance.row_height(), "{language:?}: {reset:?}");
                     }
+                    let credit_width = credit_column_width(language, appearance, "9999.9");
+                    for value in [credit_label(language), "9999.9"] {
+                        let (width, height) = width_of(label_font, value);
+                        assert!(width <= credit_width, "{language:?}: {value:?}");
+                        assert!(height <= appearance.row_height(), "{language:?}: {value:?}");
+                    }
                     let _ = DeleteObject(label_font);
                     let _ = DeleteObject(reset_font);
                 }
+            }
+            ReleaseDC(HWND::default(), hdc);
+        }
+    }
+
+    #[test]
+    fn credit_balance_formats_compactly() {
+        assert_eq!(credit_value(0.0), "0.0");
+        assert_eq!(credit_value(939.7148505), "939.7");
+        assert_eq!(credit_value(10_000.0), "10.0k");
+        assert_eq!(credit_value(1_250_000.0), "1.2M");
+    }
+
+    #[test]
+    fn credit_font_fits_two_rows_even_with_one_quota_row() {
+        unsafe {
+            let hdc = GetDC(HWND::default());
+            assert!(!hdc.is_invalid());
+            let selected = Appearance {
+                font_size: FontSize::Px16,
+                ..Appearance::default()
+            };
+            for (height, expected) in [
+                (sc(38), FontSize::Px12),
+                (sc(40), FontSize::Px14),
+                (sc(46), FontSize::Px16),
+            ] {
+                let appearance = credit_appearance(selected, height);
+                assert_eq!(appearance.font_size, expected);
+                let font = create_widget_font(appearance);
+                assert!(!font.is_invalid());
+                let old = SelectObject(hdc, font);
+                let mut metrics = TEXTMETRICW::default();
+                assert!(GetTextMetricsW(hdc, &mut metrics).as_bool());
+                assert!(metrics.tmHeight <= appearance.row_height().min(height / 2));
+                SelectObject(hdc, old);
+                let _ = DeleteObject(font);
             }
             ReleaseDC(HWND::default(), hdc);
         }
@@ -5031,15 +5373,18 @@ mod tests {
         let old: SettingsFile = serde_json::from_str(&test_settings_json("zh-CN")).unwrap();
         assert_eq!(old.appearance, Appearance::default());
         assert_eq!(old.monitor_device, None);
+        assert!(!old.show_credit_balance);
 
         let customized = SettingsFile {
             appearance: Appearance::translucent_dark_taskbar(),
+            show_credit_balance: true,
             ..old
         };
         assert_eq!(customized.appearance.bar_style, BarStyle::Continuous);
         let json = serde_json::to_string(&customized).unwrap();
         let restored: SettingsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.appearance, Appearance::translucent_dark_taskbar());
+        assert!(restored.show_credit_balance);
     }
 
     #[test]
@@ -5141,6 +5486,111 @@ mod tests {
             poll_error_display_label(poller::PollError::RequestFailed, LanguageId::English),
             "ERR"
         );
+    }
+
+    #[test]
+    fn notification_area_bounds_preserve_primary_tray_and_reject_other_monitors() {
+        let taskbar = RECT {
+            left: 432,
+            top: -48,
+            right: 2992,
+            bottom: 0,
+        };
+        let clock = RECT {
+            left: 2850,
+            top: -48,
+            right: 2992,
+            bottom: 0,
+        };
+        assert_eq!(notification_area_left(taskbar, clock), Some(2850));
+        assert_eq!(
+            notification_area_left(
+                taskbar,
+                RECT {
+                    top: 1392,
+                    bottom: 1440,
+                    ..clock
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            notification_area_left(
+                taskbar,
+                RECT {
+                    left: 3000,
+                    right: 3100,
+                    ..clock
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            notification_area_left(
+                taskbar,
+                RECT {
+                    right: 3000,
+                    ..clock
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            notification_area_left(
+                taskbar,
+                RECT {
+                    left: 2992,
+                    ..clock
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn composed_clock_reservation_scales_with_taskbar_height() {
+        assert_eq!(fallback_notification_width(48, Some((274, 48))), 274);
+        assert_eq!(fallback_notification_width(72, Some((274, 48))), 411);
+        assert_eq!(fallback_notification_width(48, Some((100, 48))), 192);
+        assert_eq!(fallback_notification_width(48, None), 192);
+        assert_eq!(fallback_notification_width(48, Some((274, 0))), 192);
+    }
+
+    #[test]
+    fn secondary_taskbar_without_tray_keeps_widget_clear_of_clock() {
+        // Windows 11 secondary taskbars render the clock in a composition
+        // bridge, without a TrayNotifyWnd or a separate clock HWND.
+        unsafe {
+            let taskbar = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!("secondary-taskbar-placement-test"),
+                WS_POPUP,
+                432,
+                -48,
+                2560,
+                48,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let rect = RECT {
+                left: 432,
+                top: -48,
+                right: 2992,
+                bottom: 0,
+            };
+            let content_right = tray_left_for_taskbar(taskbar, rect);
+            let widget_left = compute_anchor_x(rect.left, content_right, 287, 0, false);
+            let _ = DestroyWindow(taskbar);
+            assert!(
+                widget_left + 287 <= rect.right - 192,
+                "widget must leave space for the composed secondary clock; right edge was {}",
+                widget_left + 287
+            );
+        }
     }
 
     #[test]

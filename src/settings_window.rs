@@ -165,6 +165,8 @@ enum Row {
     Preview {
         appearance: Appearance,
         system_dark: bool,
+        providers: [bool; 3],
+        show_credit_balance: bool,
     },
     Check {
         item: OptionItem,
@@ -614,6 +616,21 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 } else {
                     one_window
                 }),
+                check(
+                    credit_label(s.language),
+                    IDM_SHOW_CREDIT_BALANCE,
+                    s.show_credit_balance,
+                )
+                .hint(s.credit_hidden_for_space.then(|| {
+                    Hint::Warning(
+                        if s.language == LanguageId::SimplifiedChinese {
+                            "任务栏空间不足，点数暂时隐藏；其他额度仍会显示。"
+                        } else {
+                            "Not enough taskbar space. Credits are hidden; other quotas remain visible."
+                        }
+                        .into(),
+                    )
+                })),
                 choice(
                     strings.quota_value,
                     &[
@@ -634,6 +651,8 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 Row::Preview {
                     appearance: a,
                     system_dark: s.is_dark,
+                    providers: [s.show_claude_code, s.show_codex, s.show_antigravity],
+                    show_credit_balance: s.show_credit_balance,
                 },
                 section(strings.widget_style_section),
                 choice(
@@ -2177,6 +2196,8 @@ struct PreviewKey {
     appearance: Appearance,
     system_dark: bool,
     language: LanguageId,
+    providers: [bool; 3],
+    show_credit_balance: bool,
     widget_dpi: u32,
 }
 
@@ -3662,6 +3683,8 @@ impl Panel {
                 Row::Preview {
                     appearance,
                     system_dark,
+                    providers,
+                    show_credit_balance,
                 } => {
                     draw_text(
                         dc,
@@ -3687,6 +3710,8 @@ impl Panel {
                         *appearance,
                         *system_dark,
                         language,
+                        *providers,
+                        *show_credit_balance,
                     );
                 }
                 Row::Note(hint) => draw_text(
@@ -3844,6 +3869,8 @@ impl Panel {
         appearance: Appearance,
         system_dark: bool,
         language: LanguageId,
+        providers: [bool; 3],
+        show_credit_balance: bool,
     ) {
         let available = area.right - area.left;
         if available <= 0 {
@@ -3853,11 +3880,18 @@ impl Panel {
             appearance,
             system_dark,
             language,
+            providers,
+            show_credit_balance,
             widget_dpi: CURRENT_DPI.load(Ordering::Relaxed),
         };
         let mut cache = self.preview.borrow_mut();
         if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            let width = total_widget_width_for(3, language, appearance);
+            let width = appearance_preview::sample_width(
+                appearance,
+                language,
+                providers,
+                show_credit_balance,
+            );
             let height = sc(WIDGET_HEIGHT);
             *cache = Bitmap::new(width, height).map(|bitmap| {
                 appearance_preview::paint_sample(
@@ -3867,6 +3901,8 @@ impl Panel {
                     appearance,
                     system_dark,
                     language,
+                    providers,
+                    show_credit_balance,
                 );
                 (key, bitmap)
             });
@@ -4746,6 +4782,11 @@ pub(super) unsafe fn show(widget: HWND) {
     with_panel(|panel| panel.sync(true));
     SetTimer(hwnd, REFRESH_TIMER, 1000, None);
     let _ = ShowWindow(hwnd, SW_SHOW);
+    // A launcher using STARTF_USESHOWWINDOW/SW_HIDE can override the first
+    // ShowWindow call. Honor the user's request even after a hidden startup.
+    if !IsWindowVisible(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
     let _ = SetForegroundWindow(hwnd);
     with_panel(|panel| {
         let _ = SetFocus(panel.nav);
@@ -5403,6 +5444,37 @@ mod tests {
     use poller::PollError;
 
     #[test]
+    #[ignore = "run alone in a fresh process with a hidden startup window"]
+    fn settings_open_on_first_request_after_hidden_startup() {
+        unsafe {
+            show(HWND::default());
+            let hwnd = current_window();
+            let visible = !hwnd.is_invalid() && IsWindowVisible(hwnd).as_bool();
+            show(HWND::default());
+            let visible_on_second_request = IsWindowVisible(hwnd).as_bool();
+            close();
+            eprintln!("first_request_visible={visible} second_request_visible={visible_on_second_request}");
+            assert!(visible_on_second_request);
+            assert!(
+                visible,
+                "the first settings request must display the window"
+            );
+
+            show(HWND::default());
+            let hwnd = current_window();
+            assert!(IsWindowVisible(hwnd).as_bool());
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            show(HWND::default());
+            let restored = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+            close();
+            assert!(
+                restored,
+                "an existing minimized settings window must restore"
+            );
+        }
+    }
+
+    #[test]
     fn page_slide_eases_into_the_final_position() {
         let distance = scale(14, 192);
         assert_eq!(page_slide(Duration::ZERO, distance), 28);
@@ -5598,6 +5670,7 @@ mod tests {
                 *state = Some(AppState {
                     hwnd: SendHwnd::from_hwnd(HWND::default()),
                     taskbar_hwnd: None,
+                    widgets_bounds: None,
                     tray_notify_hwnd: None,
                     win_event_hook: None,
                     is_dark: false,
@@ -5627,6 +5700,8 @@ mod tests {
                     antigravity_groups: Vec::new(),
                     show_session_window: true,
                     show_weekly_window: true,
+                    show_credit_balance: true,
+                    credit_hidden_for_space: false,
                     alert_threshold_percent: 20,
                     notified_quota_windows: BTreeSet::new(),
                     notify_on_reset: true,
@@ -5722,6 +5797,12 @@ mod tests {
             with_panel(|p| p.sync(true));
             let dark_general = with_panel(|p| p.capture_window()).flatten().unwrap();
             save_bmp(&dir.join("02-general-dark.bmp"), &dark_general);
+            with_panel(|p| {
+                p.page = 2;
+                p.sync(true);
+            });
+            let dark_appearance = with_panel(|p| p.capture_window()).flatten().unwrap();
+            save_bmp(&dir.join("02-appearance-dark.bmp"), &dark_appearance);
 
             // 3. Light Appearance page (scroll bar active, verify identical card width!)
             if let Some(s) = lock_state().as_mut() {
