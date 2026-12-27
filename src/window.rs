@@ -3819,7 +3819,13 @@ fn position_at_taskbar() {
     if embedded {
         // Child window: coordinates relative to parent (taskbar)
         let x = x - taskbar_rect.left;
-        native_interop::position_embedded(hwnd, x, y - taskbar_rect.top, widget_width, widget_height);
+        native_interop::position_embedded(
+            hwnd,
+            x,
+            y - taskbar_rect.top,
+            widget_width,
+            widget_height,
+        );
         diagnose::log(format!(
             "positioned embedded widget at x={x} y={} w={widget_width} h={widget_height}",
             y - taskbar_rect.top
